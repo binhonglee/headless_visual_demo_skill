@@ -1,0 +1,241 @@
+---
+name: headless-capture
+description: Capture screenshots/recordings of desktop or web apps for visual verification. Works across Linux, macOS, and Windows. Supports Tauri, Electron, native desktop apps (via Xvfb/screencapture/gdigrab), and web apps (via Playwright). Use proactively after UI changes so the human can verify without running the app locally.
+triggers:
+  - after modifying UI files (*.tsx, *.vue, *.svelte, *.jsx, *.html, *.css, src-tauri/**, renderer/**)
+  - when user asks to verify UI changes visually
+  - when user mentions "screenshot", "capture", "recording", or "show me"
+  - after implementing a UI feature or fixing a visual bug
+  - when working remotely and the human can't see the running app
+---
+
+# Headless Capture
+
+Capture screenshots and recordings of desktop or web applications for visual verification. This skill helps remote agents show their UI work to humans who aren't watching the screen live.
+
+This skill is about delivering visual artifacts to a human for verification. It is not an agent-vision feedback loop; for browser automation and self-correction, prefer Playwright/CDP-style tooling directly.
+
+## When to use this skill
+
+**Proactively suggest captures when:**
+- You just modified UI code (React, Vue, Svelte, HTML/CSS, Tauri frontend, Electron renderer)
+- You implemented a visual feature or fixed a UI bug
+- The user asks "what does it look like?" or "can you show me?"
+- You're working in a remote session and the human can't see the app
+
+**Don't use this skill when:**
+- Pure backend/API changes with no UI impact
+- The user is sitting in front of the same screen (just tell them to look)
+- The app doesn't have a visual interface
+
+## Supported platforms and app types
+
+| App Type | Linux | macOS | Windows |
+|----------|-------|-------|---------|
+| **Web apps** (Vite, Next.js, etc.) | Playwright | Playwright | Playwright |
+| **Tauri** | Xvfb + import/ffmpeg | screencapture + ffmpeg | nircmd + ffmpeg |
+| **Electron** | Xvfb + import/ffmpeg | screencapture + ffmpeg | nircmd + ffmpeg |
+| **Native GTK/Qt/etc.** | Xvfb + import/ffmpeg | screencapture + ffmpeg | nircmd + ffmpeg |
+
+Playwright is the preferred path for web apps — it's simpler, cross-platform, and doesn't need a virtual display.
+
+## What you're building
+
+1. **Capture script** (`scripts/capture.mjs`) — unified script that:
+   - Detects OS and app type
+   - Uses Playwright for web apps, platform-native tools for desktop apps
+   - Outputs to `artifacts/captures/`
+
+2. **SessionStart hook** (Linux/Claude Code on the web) — installs toolchain automatically
+
+3. **Wrapper scripts** in `package.json` for easy invocation
+
+4. **`.gitignore`** entry for artifacts
+
+## Workflow
+
+### 1. Detect environment
+
+First, determine OS and app type:
+
+```javascript
+// OS detection
+const platform = process.platform; // 'linux', 'darwin', 'win32'
+
+// App type detection - check in order:
+// 1. Web app: package.json has vite/next/nuxt/astro/remix OR user specifies URL
+// 2. Tauri: src-tauri/Cargo.toml exists
+// 3. Electron: package.json has "electron" dependency
+// 4. Native: ask user for binary path
+```
+
+### 2. Choose capture strategy
+
+**Web apps (Playwright path):**
+- Install: `npm install -D playwright @playwright/test`
+- No Xvfb needed — Playwright runs headless Chromium
+- Works identically on all platforms
+- Can capture at specific viewport sizes, wait for selectors, etc.
+
+**Desktop apps (platform-native path):**
+
+| OS | Display | Screenshot | Recording | Input |
+|----|---------|------------|-----------|-------|
+| Linux | Xvfb (virtual) | `import -window root` | `ffmpeg -f x11grab` | `xdotool` |
+| macOS | Real display | `screencapture -x` | `ffmpeg -f avfoundation` | `cliclick` / AppleScript |
+| Windows | Real display | PowerShell or `nircmd` | `ffmpeg -f gdigrab` | `nircmd` / AutoHotkey |
+
+### 3. Confirm scope with user
+
+Use `AskUserQuestion` for:
+- **App type** if ambiguous (web vs desktop, which URL/binary)
+- **Build behavior**: auto-build when missing vs. fail with hint
+- **Capture trigger**: one-shot vs. watching for changes
+
+Don't ask about things you can decide yourself.
+
+### 4. Set up the SessionStart hook (Linux only)
+
+Copy `templates/session-start.sh` to `.claude/hooks/session-start.sh`. Register in `.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$CLAUDE_PROJECT_DIR/.claude/hooks/session-start.sh"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The hook is gated on `$CLAUDE_CODE_REMOTE` so it only runs in Claude Code on the web sessions.
+
+For macOS/Windows, document manual install in README instead of a hook.
+
+### 5. Drop in the capture script
+
+Copy `templates/capture.mjs` to `scripts/capture.mjs` and customize:
+
+- `APP_TYPE`: `'web'`, `'tauri'`, `'electron'`, or `'native'`
+- `WEB_URL`: dev server URL for web apps (e.g., `http://localhost:5173`)
+- `APP_BINARY`: path to desktop app binary
+- `WINDOW_NAME`: for desktop app window detection
+- Build command in `ensureBinary()` for desktop apps
+
+### 6. Add wrapper scripts
+
+```json
+{
+  "scripts": {
+    "capture": "node scripts/capture.mjs screenshot",
+    "capture:record": "node scripts/capture.mjs record",
+    "capture:web": "node scripts/capture.mjs screenshot --web",
+    "capture:web:record": "node scripts/capture.mjs record --web"
+  }
+}
+```
+
+### 7. Ignore output directory
+
+Add to `.gitignore`:
+```
+artifacts/captures/
+```
+
+### 8. Validate end-to-end
+
+**For web apps:**
+1. Start dev server: `npm run dev`
+2. Run: `npm run capture:web`
+3. Verify PNG shows the app, not a blank page
+
+**For desktop apps:**
+1. Build the app if needed
+2. Run: `npm run capture`
+3. Verify PNG shows the app window
+
+### 9. Attach capture to user
+
+Use the Read tool to show the PNG to the user, or describe what it shows. This proves the loop works.
+
+### 10. Document in README/AGENTS.md
+
+Add a section explaining:
+- How to run captures
+- Env knobs available
+- Platform-specific setup (macOS: `brew install ffmpeg cliclick`, Windows: `choco install ffmpeg nircmd`)
+
+## Proactive usage
+
+After modifying UI files, proactively offer to capture:
+
+```
+I've updated the login form styling. Would you like me to capture a screenshot so you can verify the changes?
+```
+
+If the user has previously accepted captures in the session, just do it:
+
+```
+I've updated the button colors. Here's a screenshot of the result:
+[attach screenshot]
+```
+
+## Platform-specific notes
+
+### Linux (Claude Code on the web)
+- SessionStart hook handles all deps
+- Xvfb creates a virtual display — no real monitor needed
+- Default display `:99`, override with `CAPTURE_DISPLAY`
+
+### macOS
+- Uses real display — works even without a logged-in GUI session if you enable screen recording permissions
+- Install: `brew install ffmpeg cliclick`
+- `screencapture -x` for silent screenshots
+- For GUI-less sessions (SSH), need to enable headless screen capture (complex, prefer Playwright for web apps)
+
+### Windows
+- Uses real display
+- Install: `choco install ffmpeg nircmd` or `winget install ffmpeg`
+- PowerShell `Add-Type` can capture screen without external tools
+- For headless/CI, use virtual display drivers or prefer Playwright
+
+### All platforms (Playwright path)
+- `npm install -D playwright`
+- `npx playwright install chromium`
+- Works headless everywhere, no platform-specific setup
+
+## Common issues
+
+**Blank captures (desktop apps):**
+- Window exists but hasn't painted yet
+- Increase `--settle` time (default 3s)
+- For Tauri, ensure WebKit env hints are set
+
+**Playwright can't connect:**
+- Dev server not running — start it first
+- Wrong URL — check port number
+- Page not ready — add `waitForSelector` or increase timeout
+
+**Permission denied (macOS):**
+- System Preferences → Security & Privacy → Screen Recording
+- Add Terminal/iTerm/your IDE
+
+**Display collision (Linux):**
+- Another Xvfb on `:99`
+- Set `CAPTURE_DISPLAY=:98` or another number
+
+**Recording shows nothing:**
+- App launched off-screen or on wrong display
+- Check `DISPLAY` env var matches Xvfb
+
+## Templates
+
+- `templates/capture.mjs` — unified capture script
+- `templates/session-start.sh` — Linux SessionStart hook

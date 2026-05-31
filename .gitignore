@@ -1,0 +1,16 @@
+# Capture artifacts
+artifacts/captures/
+
+# Node
+node_modules/
+package-lock.json
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
