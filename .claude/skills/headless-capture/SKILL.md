@@ -115,7 +115,9 @@ Copy `templates/session-start.sh` to `.claude/hooks/session-start.sh`. Register 
 }
 ```
 
-The hook is gated on `$CLAUDE_CODE_REMOTE` so it only runs in Claude Code on the web sessions.
+The hook is gated on `$CLAUDE_CODE_REMOTE` / `$CURSOR_AGENT` so it only runs in remote agent sessions, not on a local Linux dev machine. It falls back to `sudo` when the container runs as a non-root user.
+
+**Cursor Cloud Agent caveat:** Cursor does *not* run SessionStart hooks. Install the toolchain explicitly there — run `session-start.sh` directly with `CURSOR_AGENT=1`, or call it from a build/test step.
 
 For macOS/Windows, document manual install in README instead of a hook.
 
@@ -157,13 +159,22 @@ artifacts/captures/
 3. Verify PNG shows the app, not a blank page
 
 **For desktop apps:**
-1. Build the app if needed
+1. Build the app if needed — captures only matter if they show the real app, not a placeholder.
 2. Run: `npm run capture`
-3. Verify PNG shows the app window
+3. Inspect the output; don't just trust the exit code:
+   - Tiny PNG (~hundreds of bytes, 1-bit grayscale) → window appeared but hadn't painted. Bump `--settle`.
+   - Black/empty frame → check `WINDOW_NAME` matches, or the app isn't launching on the capture display.
+   - Recording shows nothing changing → app may be off-display, **or** (during a tour) `xdotool` coords are hitting title-bar chrome instead of the UI.
+4. Run a short recording too if you'll deliver video.
 
 ### 9. Attach capture to user
 
-Use the Read tool to show the PNG to the user, or describe what it shows. This proves the loop works.
+Getting the artifact in front of the human proves the loop works end to end.
+
+- **Claude Code on the web:** call `SendUserFile` with the PNG/MP4 and a one-line caption.
+- **Cursor Cloud Agent / other harnesses:** use the **Read** tool on the artifact path. PNG for stills; **MP4 for recordings** (inlines reliably). Avoid GIF in chat — it often hangs while loading.
+
+If the artifact is broken (blank/wrong) after the obvious fixes, send what you have anyway with a note on what went wrong rather than reporting success.
 
 ### 10. Document in README/AGENTS.md
 
@@ -211,6 +222,15 @@ I've updated the button colors. Here's a screenshot of the result:
 - `npx playwright install chromium`
 - Works headless everywhere, no platform-specific setup
 
+## Mouse-driven tours (optional, Linux/Xvfb)
+
+The default `record` mode grabs a settled, idle window — no input during the clip. Validate that first; only reach for tours if the user wants navigation in the deliverable (clicking tabs, opening menus, etc.).
+
+- Start `ffmpeg -f x11grab`, then drive clicks with `xdotool` during the grab.
+- Pin the window first (`xdotool windowmove <id> 0 0`) and **calibrate Y**: `mousemove --window` coords are relative to the *decorated* window, not the webview. Low Y often lands on the title bar / app logo, so the tour looks frozen on one view. Take a calibration screenshot before scripting clicks.
+- Mis-clicks on the title bar or resize edges can drag the window off-screen — keep tours session-local; don't commit machine-specific coordinate scripts to the repo.
+- Robust long-term alternative: switch views from inside the app (by element id / a test hook), or use CDP / a Tauri MCP plugin instead of pixel coordinates.
+
 ## Common issues
 
 **Blank captures (desktop apps):**
@@ -234,6 +254,26 @@ I've updated the button colors. Here's a screenshot of the result:
 **Recording shows nothing:**
 - App launched off-screen or on wrong display
 - Check `DISPLAY` env var matches Xvfb
+
+**xdotool coords on decorated windows (Linux tours):**
+- Low Y hits title-bar chrome, not the app — the tour looks "stuck" on one view. Calibrate from a screenshot.
+- Bad edge clicks can slide the window off-frame on Xvfb.
+
+**Window-name mismatch (Linux):**
+- Window titles vary by app and locale. If `--name` finds nothing, the script falls back to capturing the root display, which is fine.
+
+**Tauri build deps (Linux):**
+- If `cargo build` fails with `gdk-3.0 not found` or similar, install: `libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libcurl4-openssl-dev libssl-dev pkg-config`.
+- The SessionStart hook intentionally does *not* pull these in (heavy, only needed when building) — flag them in your docs.
+
+**EGL / DRI3 warnings (Linux):**
+- Harmless under Xvfb — neither is available. Don't chase them.
+
+**Lingering processes:**
+- Trap SIGINT/SIGTERM in the capture script and kill the app + Xvfb in cleanup, otherwise repeat runs collide on the display.
+
+**`apt-get` without root:**
+- The SessionStart hook assumes root or passwordless sudo in the remote container. If neither is available, install manually: `apt-get install -y ffmpeg imagemagick xdotool x11-utils xvfb`.
 
 ## Templates
 
