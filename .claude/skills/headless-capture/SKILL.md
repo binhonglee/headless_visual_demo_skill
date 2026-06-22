@@ -36,8 +36,24 @@ This skill is about delivering visual artifacts to a human for verification. It 
 | **Tauri** | Xvfb + import/ffmpeg | screencapture + ffmpeg | nircmd + ffmpeg |
 | **Electron** | Xvfb + import/ffmpeg | screencapture + ffmpeg | nircmd + ffmpeg |
 | **Native GTK/Qt/etc.** | Xvfb + import/ffmpeg | screencapture + ffmpeg | nircmd + ffmpeg |
+| **VS Code extension** | Xvfb + downloaded VS Code | adapt (Xvfb shape) | adapt (Xvfb shape) |
 
 Playwright is the preferred path for web apps — it's simpler, cross-platform, and doesn't need a virtual display.
+
+### Templates and recipes
+
+| App type | Template | Recipe |
+|----------|----------|--------|
+| Tauri / Electron / GTK / Qt / generic X11 (own binary) | `templates/capture.mjs` | `recipes/tauri.md` |
+| VS Code extension (hosted by a downloaded VS Code) | `templates/capture-vscode-extension.mjs` | `recipes/vscode-extension.md` |
+| Web apps | `templates/capture.mjs` (Playwright path) | — |
+
+Own-binary apps (Tauri/Electron/GTK/Qt) differ only by **values** (binary path,
+window name, env hints, build command) → one generic template. A VS Code
+extension diverges **structurally** (download the editor, run in Extension
+Development Host mode, seed a user-data-dir to auto-open the panel) → its own
+template. **A new variant earns its own template only when it adds lifecycle
+steps, not when it only changes values.**
 
 ## What you're building
 
@@ -64,10 +80,16 @@ const platform = process.platform; // 'linux', 'darwin', 'win32'
 
 // App type detection - check in order:
 // 1. Web app: package.json has vite/next/nuxt/astro/remix OR user specifies URL
-// 2. Tauri: src-tauri/Cargo.toml exists
-// 3. Electron: package.json has "electron" dependency
-// 4. Native: ask user for binary path
+// 2. VS Code extension: package.json has engines.vscode + contributes
+// 3. Tauri: src-tauri/Cargo.toml exists
+// 4. Electron: package.json has "electron" dependency
+// 5. Native: ask user for binary path
 ```
+
+A **VS Code extension** has no URL and isn't your own binary — the "app" is a
+real VS Code (Electron) editor hosting your extension. It needs the dedicated
+`templates/capture-vscode-extension.mjs` + `recipes/vscode-extension.md`, not the
+generic `capture.mjs`. If you can't tell the app type, ask the user — don't guess.
 
 ### 2. Choose capture strategy
 
@@ -123,13 +145,27 @@ For macOS/Windows, document manual install in README instead of a hook.
 
 ### 5. Drop in the capture script
 
-Copy `templates/capture.mjs` to `scripts/capture.mjs` and customize:
+**Web / own-binary apps (Tauri/Electron/GTK/Qt)** — copy `templates/capture.mjs`
+to `scripts/capture.mjs` and customize (see `recipes/tauri.md` for the own-binary
+swap-ins):
 
 - `APP_TYPE`: `'web'`, `'tauri'`, `'electron'`, or `'native'`
 - `WEB_URL`: dev server URL for web apps (e.g., `http://localhost:5173`)
 - `APP_BINARY`: path to desktop app binary
 - `WINDOW_NAME`: for desktop app window detection
 - Build command in `ensureBinary()` for desktop apps
+
+On Linux the desktop path defaults to `1920x1080`, resizes the window to fill the
+virtual screen (no window manager under Xvfb to maximize it), and captures the
+**window region** rather than the whole screen — so the screen background doesn't
+bleed in as a black strip. It falls back to root capture when `xdotool` is absent.
+
+**VS Code extension** — copy `templates/capture-vscode-extension.mjs` to
+`scripts/capture-vscode.mjs` and fill in `EXTENSION_MAIN`, `BUILD_CMD`,
+`AUTO_OPEN_SETTINGS`, and (optionally) the tour coords. See
+`recipes/vscode-extension.md`. If you only changed the extension's **webview**
+content (not the editor chrome), prefer Playwright against the webview HTML or
+over CDP — it's faster and more reliable than full-editor capture.
 
 ### 6. Add wrapper scripts
 
@@ -171,10 +207,27 @@ artifacts/captures/
 
 Getting the artifact in front of the human proves the loop works end to end.
 
-- **Claude Code on the web:** call `SendUserFile` with the PNG/MP4 and a one-line caption.
-- **Cursor Cloud Agent / other harnesses:** use the **Read** tool on the artifact path. PNG for stills; **MP4 for recordings** (inlines reliably). Avoid GIF in chat — it often hangs while loading.
+- **Claude Code on the web:** call `SendUserFile` with the PNG/MP4 and a one-line caption. Paths under `artifacts/captures/` work even though they are gitignored.
+- **Cursor Cloud Agent / other harnesses:** use the **Read** tool on the artifact path — but only after copying out of the gitignored `artifacts/captures/` (see below). PNG for stills; **MP4 for recordings** (inlines reliably). Avoid GIF in chat — it often hangs while loading.
 
 If the artifact is broken (blank/wrong) after the obvious fixes, send what you have anyway with a note on what went wrong rather than reporting success.
+
+#### Cursor Cloud Agent: copy before Read
+
+Capture scripts write to `artifacts/captures/`, which is **gitignored**. That's
+fine for generation, but **do not Read or reference a gitignored path directly** —
+Cursor chat shows **"Waiting for upload…"** forever. Copy it to the harness's
+public artifact dir first, then Read *that* path:
+
+```bash
+mkdir -p /opt/cursor/artifacts/screenshots
+cp artifacts/captures/my-shot.png /opt/cursor/artifacts/screenshots/
+# then Read /opt/cursor/artifacts/screenshots/my-shot.png
+```
+
+Don't reference `artifacts/captures/…` in markdown image syntax — those URLs
+aren't reachable from chat. Optional: bake the copy step into the capture script
+via a `PUBLIC_ARTIFACT_DIR` env var pointing at the public dir.
 
 ### 10. Document in README/AGENTS.md
 
@@ -233,6 +286,11 @@ The default `record` mode grabs a settled, idle window — no input during the c
 
 ## Common issues
 
+**Cursor chat stuck on "Waiting for upload…":**
+- You attached a gitignored path (`artifacts/captures/…`) or used markdown
+  `![](artifacts/…)`. Copy to `/opt/cursor/artifacts/screenshots/` and **Read**
+  that path instead (see step 9).
+
 **Blank captures (desktop apps):**
 - Window exists but hasn't painted yet
 - Increase `--settle` time (default 3s)
@@ -275,7 +333,10 @@ The default `record` mode grabs a settled, idle window — no input during the c
 **`apt-get` without root:**
 - The SessionStart hook assumes root or passwordless sudo in the remote container. If neither is available, install manually: `apt-get install -y ffmpeg imagemagick xdotool x11-utils xvfb`.
 
-## Templates
+## Templates and recipes
 
-- `templates/capture.mjs` — unified capture script
+- `templates/capture.mjs` — unified capture script (web + own-binary desktop)
+- `templates/capture-vscode-extension.mjs` — VS Code extension capture (downloads VS Code, EDH mode)
 - `templates/session-start.sh` — Linux SessionStart hook
+- `recipes/tauri.md` — own-binary (Tauri/Electron/GTK/Qt) swap-ins
+- `recipes/vscode-extension.md` — VS Code extension lifecycle + calibration

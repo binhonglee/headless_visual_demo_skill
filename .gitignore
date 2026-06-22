@@ -1,6 +1,9 @@
 # Capture artifacts
 artifacts/captures/
 
+# Downloaded VS Code build (capture-vscode-extension.mjs cache, ~255 MB)
+.vscode-test/
+
 # Node
 node_modules/
 package-lock.json

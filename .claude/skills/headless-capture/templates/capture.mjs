@@ -17,7 +17,7 @@
  *   --desktop        Force desktop app mode (uses platform-native tools)
  *   --url URL        URL to capture (web mode, default: http://localhost:5173)
  *   --selector SEL   Wait for this CSS selector before capture (web mode)
- *   --viewport WxH   Viewport size (web mode, default: 1280x800)
+ *   --viewport WxH   Viewport size (web mode, default: 1920x1080)
  *
  * Env vars:
  *   APP_TYPE         'web', 'tauri', 'electron', or 'native' (auto-detected if not set)
@@ -25,7 +25,9 @@
  *   APP_WINDOW_NAME  Window title for xdotool detection
  *   WEB_URL          Dev server URL for web apps
  *   CAPTURE_DISPLAY  X display for Linux (default: :99)
- *   CAPTURE_SIZE     Screen/viewport size (default: 1280x800)
+ *   CAPTURE_SIZE     Screen/viewport size (default: 1920x1080). On Linux the app
+ *                    window is resized to fill this and only the window is
+ *                    captured — not the whole virtual screen.
  *   CAPTURE_FRAMERATE Recording FPS (default: 25)
  */
 import { spawn, spawnSync, execSync } from 'node:child_process';
@@ -58,7 +60,7 @@ const APP_BINARY = process.env.APP_BINARY ?? DEFAULT_BINARY;
 const WINDOW_NAME = process.env.APP_WINDOW_NAME ?? DEFAULT_WINDOW_NAME;
 const WEB_URL = process.env.WEB_URL ?? DEFAULT_WEB_URL;
 const DISPLAY = process.env.CAPTURE_DISPLAY ?? ':99';
-const SIZE = process.env.CAPTURE_SIZE ?? '1280x800';
+const SIZE = process.env.CAPTURE_SIZE ?? '1920x1080';
 const FPS = process.env.CAPTURE_FRAMERATE ?? '25';
 
 // ============================================================================
@@ -79,7 +81,7 @@ Options:
   --desktop        Force desktop app mode
   --url URL        URL for web capture (default: ${DEFAULT_WEB_URL})
   --selector SEL   CSS selector to wait for (web mode)
-  --viewport WxH   Viewport size (default: 1280x800)
+  --viewport WxH   Viewport size (default: 1920x1080)
 `);
     process.exit(2);
   }
@@ -350,20 +352,46 @@ async function captureDesktopLinux(opts, appType) {
 
     // Wait for window
     await waitForWindow(DISPLAY, WINDOW_NAME, opts.wait * 1000);
+
+    // There's no window manager under Xvfb to maximize the window, so the app
+    // opens at its default size (smaller than the virtual screen). Resize it to
+    // fill the screen so captures use the full configured resolution instead of
+    // leaving a margin. Done before the settle so the UI reflows in time.
+    if (which('xdotool')) {
+      const sr = spawnSync('xdotool', ['search', '--name', WINDOW_NAME], {
+        env: { ...process.env, DISPLAY },
+      });
+      const wid = sr.stdout?.toString().trim().split('\n').filter(Boolean).pop();
+      if (wid) {
+        spawnSync('xdotool', ['windowmove', wid, '0', '0'], { env: { ...process.env, DISPLAY } });
+        spawnSync('xdotool', ['windowsize', wid, String(w), String(h)], { env: { ...process.env, DISPLAY } });
+      }
+    }
+
     if (opts.settle > 0) {
       console.log(`[capture] Settling for ${opts.settle}s`);
       await sleep(opts.settle * 1000);
     }
 
-    // Capture
+    // Capture just the app window so the Xvfb root background doesn't bleed in
+    // as a black strip wherever the window is smaller than the screen. Falls
+    // back to the root display when xdotool can't resolve the window.
+    const geom = getWindowGeometry(DISPLAY, WINDOW_NAME);
+    if (!geom) {
+      console.warn('[capture] Window geometry unavailable; capturing full screen (may include background)');
+    }
+
     if (opts.mode === 'screenshot') {
-      const r = spawnSync('import', ['-display', DISPLAY, '-window', 'root', opts.out], { stdio: 'inherit' });
+      const target = geom ? ['-window', geom.id] : ['-window', 'root'];
+      const r = spawnSync('import', ['-display', DISPLAY, ...target, opts.out], { stdio: 'inherit' });
       if (r.status !== 0) throw new Error(`import exited ${r.status}`);
       console.log(`[capture] Screenshot saved: ${opts.out}`);
     } else {
+      const videoSize = geom ? `${geom.w}x${geom.h}` : SIZE;
+      const input = geom ? `${DISPLAY}+${geom.x},${geom.y}` : DISPLAY;
       const r = spawnSync('ffmpeg', [
-        '-y', '-f', 'x11grab', '-framerate', FPS, '-video_size', SIZE,
-        '-i', DISPLAY, '-t', String(opts.duration),
+        '-y', '-f', 'x11grab', '-framerate', FPS, '-video_size', videoSize,
+        '-i', input, '-t', String(opts.duration),
         '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', opts.out
       ], { stdio: 'inherit' });
       if (r.status !== 0) throw new Error(`ffmpeg exited ${r.status}`);
@@ -397,6 +425,40 @@ async function waitForWindow(display, name, timeoutMs) {
     await sleep(200);
   }
   console.warn(`[capture] Window "${name}" not found; capturing root display`);
+}
+
+/**
+ * Resolve the app window's id + geometry (x, y, w, h) so we can capture exactly
+ * the window instead of the whole virtual screen. Without this, the Xvfb root
+ * background shows up as a black strip wherever the window is smaller than the
+ * screen. Returns null when xdotool is unavailable or the window can't be
+ * found, so callers fall back to grabbing the root.
+ */
+function getWindowGeometry(display, name) {
+  if (!which('xdotool')) return null;
+  const search = spawnSync('xdotool', ['search', '--name', name], {
+    env: { ...process.env, DISPLAY: display },
+  });
+  const id = search.stdout?.toString().trim().split('\n').filter(Boolean).pop();
+  if (!id) return null;
+  const geo = spawnSync('xdotool', ['getwindowgeometry', '--shell', id], {
+    env: { ...process.env, DISPLAY: display },
+  });
+  if (geo.status !== 0) return null;
+  const vars = {};
+  for (const line of geo.stdout.toString().split('\n')) {
+    const m = line.match(/^(\w+)=(.*)$/);
+    if (m) vars[m[1]] = m[2];
+  }
+  const x = parseInt(vars.X, 10);
+  const y = parseInt(vars.Y, 10);
+  let w = parseInt(vars.WIDTH, 10);
+  let h = parseInt(vars.HEIGHT, 10);
+  if (![x, y, w, h].every(Number.isFinite)) return null;
+  // libx264 + yuv420p requires even dimensions.
+  w -= w % 2;
+  h -= h % 2;
+  return { id, x, y, w, h };
 }
 
 // ============================================================================
